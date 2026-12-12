@@ -183,3 +183,63 @@ try await withLogger(mergingMetadata: ["request.id": "r1"]) { captured in
     }.resume()
 }
 ```
+
+#### Find unbound task-local loggers during migration
+
+The default fallback for ``Logger/current`` asks the bootstrap factory for an empty label.
+During migration, an application can reserve that label for a handler that traps in debug
+builds and tags fallback events in release builds. Bootstrap before the first use of
+``Logger/current``, and use nonempty labels for explicitly created loggers.
+
+```swift
+import Logging
+
+struct TaskLocalFallbackHandler: LogHandler {
+    var downstream: StreamLogHandler
+
+    var logLevel: Logger.Level {
+        get { self.downstream.logLevel }
+        set { self.downstream.logLevel = newValue }
+    }
+
+    var metadata: Logger.Metadata {
+        get { self.downstream.metadata }
+        set { self.downstream.metadata = newValue }
+    }
+
+    var metadataProvider: Logger.MetadataProvider? {
+        get { self.downstream.metadataProvider }
+        set { self.downstream.metadataProvider = newValue }
+    }
+
+    subscript(metadataKey key: String) -> Logger.Metadata.Value? {
+        get { self.downstream[metadataKey: key] }
+        set { self.downstream[metadataKey: key] = newValue }
+    }
+
+    func log(event: LogEvent) {
+        #if DEBUG
+        fatalError("Logger.current was used without a bound logger")
+        #else
+        var event = event
+        var metadata = event.metadata ?? [:]
+        metadata["logging.task-local-fallback"] = "true"
+        event.metadata = metadata
+        self.downstream.log(event: event)
+        #endif
+    }
+}
+
+LoggingSystem.bootstrap { label in
+    var handler = StreamLogHandler.standardError(label: label)
+    if label.isEmpty {
+        handler.logLevel = .trace
+        return TaskLocalFallbackHandler(downstream: handler)
+    }
+    return handler
+}
+```
+
+This debug trap detects calls that reach the fallback handler. Log statements compiled out
+by a package trait can't reach it. In release builds, filter for
+`logging.task-local-fallback=true` to find call sites that still need a logger binding.
